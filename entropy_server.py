@@ -24,6 +24,12 @@ def _env_flag(name: str, default: str = "0") -> bool:
 
 UDP_HOST = os.getenv("UDP_HOST", "0.0.0.0")
 UDP_PORT = int(os.getenv("UDP_PORT", "5005"))
+# All nodes share one UDP socket, drained by a single thread that also mixes
+# entropy. A waterfall frame arrives as a burst of up to ~64 KB parts (e.g.
+# 5 x 64 KB = ~320 KB per frame) and is only usable if *every* part lands, so
+# the Linux default buffer (~208 KB) silently drops whole frames. The kernel
+# caps this at net.core.rmem_max -- raise it too (compose `sysctls`).
+UDP_RCVBUF_BYTES = int(os.getenv("UDP_RCVBUF_BYTES", str(8 * 1024 * 1024)))
 HTTP_PORT = int(os.getenv("HTTP_PORT", "8080"))
 TELNET_PORT = int(os.getenv("TELNET_PORT", "1420"))
 RAW_TELNET_PORT = int(os.getenv("RAW_TELNET_PORT", "1421"))
@@ -1732,8 +1738,21 @@ def _handle_node_metrics(message: dict):
 
 def udp_receiver_worker():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if UDP_RCVBUF_BYTES > 0:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF_BYTES)
+        except OSError as exc:
+            log(f"[!] Could not set UDP SO_RCVBUF={UDP_RCVBUF_BYTES}: {exc}")
     sock.bind((UDP_HOST, UDP_PORT))
-    log(f"[*] UDP receiver listening on {UDP_HOST}:{UDP_PORT}")
+    effective_rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    log(
+        f"[*] UDP receiver listening on {UDP_HOST}:{UDP_PORT} "
+        f"(rcvbuf requested={UDP_RCVBUF_BYTES}, effective={effective_rcvbuf})"
+    )
+    # Linux reports double the granted size; less than requested means
+    # net.core.rmem_max capped it and large waterfall frames may still drop.
+    if UDP_RCVBUF_BYTES > 0 and effective_rcvbuf < UDP_RCVBUF_BYTES:
+        log("[!] UDP receive buffer capped by net.core.rmem_max -- waterfall frames may be dropped.")
 
     while True:
         packet, address = sock.recvfrom(65535)
